@@ -52,6 +52,7 @@ def send_ntfy(
     priority: int = 3,
     tags: str = "bell",
     click_url: str | None = None,
+    actions: str | None = None,
 ) -> None:
     if not topic:
         print("WARN: NTFY_TOPIC is empty; skipping push notification.", file=sys.stderr)
@@ -67,6 +68,8 @@ def send_ntfy(
     }
     if click_url:
         headers["Click"] = click_url
+    if actions:
+        headers["Actions"] = actions.encode("ascii", errors="replace").decode("ascii")
     req = urllib.request.Request(
         url,
         data=message.encode("utf-8"),
@@ -128,13 +131,15 @@ def load_proposals_from_env() -> dict[int, str]:
     return proposals
 
 
-def send_proposal_copy_notification(topic: str, num: int, proposal_text: str, dry_run: bool) -> None:
+def send_proposal_copy_notification(topic: str, num: int, proposal_text: str, html_url: str, dry_run: bool) -> None:
+    comment_url = f"{html_url}#new_comment_field"
+    actions = f"view, Open #{num} Comment Box, {comment_url}"
     encoded = proposal_text.encode("utf-8")
     byte_len = len(encoded)
     if byte_len > MAX_NTFY_BYTES:
         print(f"  WARN: Proposal for #{num} is {byte_len} bytes (> {MAX_NTFY_BYTES}); sending pointer notice instead.")
         if dry_run:
-            print(f"  [DRY-RUN] Would send oversized proposal notice for #{num} ({byte_len} bytes)")
+            print(f"  [DRY-RUN] Would send oversized proposal notice for #{num} ({byte_len} bytes) -> {comment_url}")
             return
         send_ntfy(
             topic,
@@ -142,17 +147,21 @@ def send_proposal_copy_notification(topic: str, num: int, proposal_text: str, dr
             message=f"Proposal #{num} is {byte_len} bytes (ntfy limit is 4096 bytes). Open proposals/{num}-proposal.md to copy it.",
             priority=4,
             tags="warning,clipboard",
+            click_url=comment_url,
+            actions=actions,
         )
         return
     if dry_run:
-        print(f"  [DRY-RUN] Would send private copy-ready proposal for #{num} ({byte_len} bytes)")
+        print(f"  [DRY-RUN] Would send private copy-ready proposal for #{num} ({byte_len} bytes) | click={comment_url} | actions={actions}")
         return
     send_ntfy(
         topic,
-        title=f"COPY PROPOSAL #{num} (Tap and Copy)",
+        title=f"COPY PROPOSAL #{num} (Long-press -> Copy)",
         message=proposal_text,
         priority=4,
         tags="clipboard",
+        click_url=comment_url,
+        actions=actions,
     )
     print(f"  SENT private copy-ready proposal for #{num} ({byte_len} bytes)")
 
@@ -174,12 +183,47 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Alert-only Expensify Help Wanted watcher.")
     parser.add_argument("--dry-run", action="store_true", help="Print actions without sending alerts or modifying seen.json.")
     parser.add_argument("--test-ping", action="store_true", help="Send a live confirmation ping to ntfy.")
+    parser.add_argument("--test-issue", type=int, default=None, help="Drill the 2-notification copy flow for an armed issue number.")
     args = parser.parse_args()
 
     token = os.environ.get("GITHUB_TOKEN") or None
     topic = (os.environ.get("NTFY_TOPIC") or "").strip()
     proposals = load_proposals_from_env()
     armed_ids = sorted(proposals.keys())
+
+    if args.test_issue is not None:
+        num = args.test_issue
+        if num not in proposals:
+            print(
+                f"ERROR: Issue #{num} is not in PROPOSALS_JSON. Armed proposals: {armed_ids}",
+                file=sys.stderr,
+            )
+            return 1
+        html_url = f"https://github.com/{REPO}/issues/{num}"
+        comment_url = f"{html_url}#new_comment_field"
+        actions = f"view, Open #{num} Comment Box, {comment_url}; view, Top of Issue, {html_url}"
+        alert_title = f"[TEST] READY TO PASTE: Expensify #{num} is HELP WANTED!"
+        alert_body = (
+            f"Drill alert for #{num} (seen.json unchanged).\n"
+            f"Flow: Long-press Copy on the next alert -> tap Open #{num} Comment Box -> Paste -> Comment."
+        )
+        if args.dry_run:
+            print(f"[DRY-RUN] Would send Alert #1: {alert_title} | click={comment_url} | actions={actions}")
+            send_proposal_copy_notification(topic, num, proposals[num], html_url, dry_run=True)
+            print("[DRY-RUN] Did not modify seen.json or send notifications.")
+            return 0
+        send_ntfy(
+            topic,
+            title=alert_title,
+            message=alert_body,
+            priority=5,
+            tags="rotating_light,moneybag",
+            click_url=comment_url,
+            actions=actions,
+        )
+        send_proposal_copy_notification(topic, num, proposals[num], html_url, dry_run=False)
+        print(f"SENT 2-notification drill for #{num} (seen.json unchanged).")
+        return 0
 
     state = load_state(STATE_FILE)
     was_initialized = bool(state["initialized"])
@@ -220,16 +264,18 @@ def main() -> int:
         print(f"  #{num} [{issue_state}] HW={is_hw} comments={comments} armed={num in proposals} labels={labels}")
 
         if issue_state == "open" and is_hw and num not in alerted_ids:
+            comment_url = f"{html_url}#new_comment_field"
+            actions = f"view, Open #{num} Comment Box, {comment_url}; view, Top of Issue, {html_url}"
             alert_title = f"READY TO PASTE: Expensify #{num} is HELP WANTED!"
             alert_body = (
                 f"{title}\n"
                 f"Comments: {comments}\n"
-                f"Action: Tap notification to open issue, skim latest comments, then copy proposal from the next alert."
+                f"Action: Tap notification to open comment box, skim latest comments, then copy proposal from the next alert."
             )
             if args.dry_run:
-                print(f"  [DRY-RUN] Would send URGENT ntfy alert: {alert_title} -> {html_url}")
+                print(f"  [DRY-RUN] Would send URGENT ntfy alert: {alert_title} -> {comment_url} | actions={actions}")
                 if num in proposals:
-                    send_proposal_copy_notification(topic, num, proposals[num], dry_run=True)
+                    send_proposal_copy_notification(topic, num, proposals[num], html_url, dry_run=True)
             else:
                 send_ntfy(
                     topic,
@@ -237,10 +283,11 @@ def main() -> int:
                     message=alert_body,
                     priority=5,
                     tags="rotating_light,moneybag",
-                    click_url=html_url,
+                    click_url=comment_url,
+                    actions=actions,
                 )
                 if num in proposals:
-                    send_proposal_copy_notification(topic, num, proposals[num], dry_run=False)
+                    send_proposal_copy_notification(topic, num, proposals[num], html_url, dry_run=False)
                 alerted_ids.add(num)
                 print(f"  SENT URGENT alert for #{num}")
 
@@ -296,6 +343,8 @@ def main() -> int:
             if not is_web_friendly or num in alerted_ids:
                 continue
 
+            comment_url = f"{html_url}#new_comment_field"
+            actions = f"view, Open #{num} Comment Box, {comment_url}; view, Top of Issue, {html_url}"
             alert_title = f"NEW Web Help Wanted: Expensify #{num}"
             alert_body = (
                 f"{title}\n"
@@ -303,9 +352,9 @@ def main() -> int:
                 f"Review comments before drafting or posting a proposal."
             )
             if args.dry_run:
-                print(f"  [DRY-RUN] Would send ntfy alert: {alert_title} -> {html_url}")
+                print(f"  [DRY-RUN] Would send ntfy alert: {alert_title} -> {comment_url} | actions={actions}")
                 if num in proposals:
-                    send_proposal_copy_notification(topic, num, proposals[num], dry_run=True)
+                    send_proposal_copy_notification(topic, num, proposals[num], html_url, dry_run=True)
             else:
                 send_ntfy(
                     topic,
@@ -313,10 +362,11 @@ def main() -> int:
                     message=alert_body,
                     priority=4,
                     tags="bell,dollar",
-                    click_url=html_url,
+                    click_url=comment_url,
+                    actions=actions,
                 )
                 if num in proposals:
-                    send_proposal_copy_notification(topic, num, proposals[num], dry_run=False)
+                    send_proposal_copy_notification(topic, num, proposals[num], html_url, dry_run=False)
                 alerted_ids.add(num)
                 print(f"  SENT alert for #{num}")
 

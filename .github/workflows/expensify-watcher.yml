@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+    inputs:
+      test_issue:
+        description: 'Optional issue # to drill the 2-notification phone copy flow (e.g. 110386). Leave blank for normal test ping.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -30,7 +35,9 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           PROPOSALS_JSON: ${{ secrets.PROPOSALS_JSON }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.test_issue }}" ]; then
+            python check_expensify.py --test-issue "${{ inputs.test_issue }}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             python check_expensify.py --test-ping
           else
             python check_expensify.py
