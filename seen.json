@@ -1,4 +1,15 @@
 {
-  "initialized": false,
-  "alerted_help_wanted": []
+  "initialized": true,
+  "alerted_help_wanted": [
+    91935,
+    102630,
+    103875,
+    105153,
+    106782,
+    108189,
+    108736,
+    110193,
+    110350,
+    110384
+  ]
 }
