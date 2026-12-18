@@ -15,24 +15,20 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROPOSALS_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "proposals"))
 FILENAME_RE = re.compile(r"^(\d+)-proposal\.md$")
 MAX_NTFY_BYTES = 4000
+MAX_GITHUB_SECRET_BYTES = 48000
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate and bundle proposals into PROPOSALS_JSON.")
-    parser.add_argument("--check", action="store_true", help="Validate only; do not modify clipboard.")
-    parser.add_argument("--print", dest="print_json", action="store_true", help="Print the bundled JSON to stdout.")
-    args = parser.parse_args()
-
-    pattern = os.path.join(PROPOSALS_DIR, "*-proposal.md")
+def collect_and_validate_proposals(proposals_dir: str) -> tuple[dict[str, str], list[str]]:
+    """Validate all *-proposal.md files in proposals_dir and return (mapping, errors)."""
+    pattern = os.path.join(proposals_dir, "*-proposal.md")
     files = sorted(glob.glob(pattern))
     if not files:
-        print(f"ERROR: No proposal files found matching {pattern}", file=sys.stderr)
-        return 1
+        return {}, [f"No proposal files found matching {pattern}"]
 
     mapping: dict[str, str] = {}
-    has_errors = False
+    errors: list[str] = []
 
-    print(f"Scanning {PROPOSALS_DIR} ({len(files)} file(s)):")
+    print(f"Scanning {proposals_dir} ({len(files)} file(s)):")
     for path in files:
         name = os.path.basename(path)
         match = FILENAME_RE.match(name)
@@ -40,22 +36,62 @@ def main() -> int:
             print(f"  SKIP  {name} (filename does not match <issue>-proposal.md)")
             continue
         issue_num = match.group(1)
-        with open(path, "r", encoding="utf-8") as fh:
-            text = fh.read().strip()
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                text = fh.read().strip()
+        except (UnicodeDecodeError, OSError) as exc:
+            msg = f"#{issue_num}: could not read as UTF-8 ({exc})"
+            errors.append(msg)
+            print(f"  ERROR {msg}")
+            continue
+
         byte_len = len(text.encode("utf-8"))
         issues: list[str] = []
         if not text.startswith("## Proposal"):
             issues.append("does not start with '## Proposal'")
+        if not text.isascii():
+            non_ascii = sorted({ch for ch in text if ord(ch) > 127})
+            sample = " ".join(f"U+{ord(ch):04X}" for ch in non_ascii[:5])
+            issues.append(f"contains non-ASCII characters ({sample})")
         if byte_len > MAX_NTFY_BYTES:
             issues.append(f"exceeds ntfy safe limit ({byte_len} > {MAX_NTFY_BYTES} bytes)")
+
         if issues:
-            has_errors = True
-            print(f"  ERROR #{issue_num} ({byte_len} bytes): {'; '.join(issues)}")
+            msg = f"#{issue_num} ({byte_len} bytes): {'; '.join(issues)}"
+            errors.append(msg)
+            print(f"  ERROR {msg}")
         else:
-            print(f"  OK    #{issue_num} ({byte_len} bytes)")
+            print(f"  OK    #{issue_num} ({byte_len} bytes, pure ASCII)")
             mapping[issue_num] = text
 
-    if has_errors or not mapping:
+    if not mapping and not errors:
+        errors.append("No valid <issue>-proposal.md files found.")
+
+    if mapping:
+        payload = json.dumps(mapping, separators=(",", ":"), ensure_ascii=True)
+        payload_bytes = len(payload.encode("utf-8"))
+        if payload_bytes >= MAX_GITHUB_SECRET_BYTES:
+            errors.append(
+                f"Total PROPOSALS_JSON ({payload_bytes} bytes) meets or exceeds "
+                f"GitHub Secret limit ({MAX_GITHUB_SECRET_BYTES} bytes)."
+            )
+        if json.loads(payload) != mapping:
+            errors.append("JSON round-trip integrity check failed.")
+
+    return mapping, errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate and bundle proposals into PROPOSALS_JSON.")
+    parser.add_argument("--check", action="store_true", help="Validate only; do not modify clipboard.")
+    parser.add_argument("--print", dest="print_json", action="store_true", help="Print the bundled JSON to stdout.")
+    parser.add_argument("--dir", dest="proposals_dir", default=PROPOSALS_DIR, help="Override proposals directory.")
+    args = parser.parse_args(argv)
+
+    mapping, errors = collect_and_validate_proposals(args.proposals_dir)
+    if errors or not mapping:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
         print("Validation failed; clipboard not updated.", file=sys.stderr)
         return 1
 
@@ -70,7 +106,10 @@ def main() -> int:
         return 0
 
     subprocess.run(["clip"], input=payload.encode("utf-8"), check=True)
-    print(f"Copied PROPOSALS_JSON ({len(mapping)} proposals, {payload_bytes} bytes) to clipboard! Paste into GitHub Secret: PROPOSALS_JSON")
+    print(
+        f"Copied PROPOSALS_JSON ({len(mapping)} proposals, {payload_bytes} bytes) to clipboard! "
+        "Paste into GitHub Secret: PROPOSALS_JSON"
+    )
     return 0
 
 

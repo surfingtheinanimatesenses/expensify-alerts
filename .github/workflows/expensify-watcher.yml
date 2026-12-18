@@ -5,8 +5,18 @@ on:
     - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'What to run (drill_proposal tests the 1-tap Copy Proposal button)'
+        type: choice
+        required: true
+        default: drill_proposal
+        options:
+          - drill_proposal
+          - health_ping
+          - run_watcher_now
       test_issue:
-        description: 'Optional issue # to drill the 2-notification phone copy flow (e.g. 110386). Leave blank for normal test ping.'
+        description: 'Optional issue # for drill_proposal (e.g. 110386 or #110386). Leave blank to auto-drill the first armed proposal.'
+        type: string
         required: false
         default: ''
 
@@ -14,12 +24,13 @@ permissions:
   contents: write
 
 concurrency:
-  group: expensify-watcher
+  group: expensify-watcher-${{ github.event_name == 'schedule' && 'cron' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 6
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -34,13 +45,29 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           PROPOSALS_JSON: ${{ secrets.PROPOSALS_JSON }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_TEST_ISSUE: ${{ inputs.test_issue }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.test_issue }}" ]; then
-            python check_expensify.py --test-issue "${{ inputs.test_issue }}"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            python check_expensify.py --test-ping
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "$INPUT_MODE" in
+              drill_proposal)
+                TARGET="${INPUT_TEST_ISSUE:-auto}"
+                python check_expensify.py --test-issue "$TARGET"
+                ;;
+              health_ping)
+                python check_expensify.py --test-ping
+                ;;
+              run_watcher_now)
+                python check_expensify.py
+                ;;
+              *)
+                echo "ERROR: Unknown mode: $INPUT_MODE" >&2
+                exit 1
+                ;;
+            esac
           else
-            python check_expensify.py
+            python check_expensify.py --loop-seconds 210 --interval-seconds 50
           fi
 
       - name: Commit updated seen.json if changed
@@ -50,7 +77,16 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add seen.json
             git commit -m "Update seen.json [skip ci]"
-            git push
+            for attempt in 1 2 3; do
+              if git pull --rebase origin main && git push origin HEAD:main; then
+                echo "Pushed seen.json on attempt $attempt."
+                exit 0
+              fi
+              echo "Push attempt $attempt failed; retrying..."
+              sleep 2
+            done
+            echo "ERROR: Failed to push seen.json after 3 attempts." >&2
+            exit 1
           else
             echo "seen.json unchanged; skipping commit."
           fi

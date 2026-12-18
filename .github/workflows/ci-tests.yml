@@ -1,0 +1,28 @@
+name: Watcher CI Tests
+
+on:
+  push:
+    paths-ignore:
+      - 'seen.json'
+  pull_request:
+    paths-ignore:
+      - 'seen.json'
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run unittest suite
+        run: python -m unittest discover -s . -p "test_*.py" -v
