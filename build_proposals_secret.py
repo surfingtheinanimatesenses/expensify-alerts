@@ -16,6 +16,10 @@ PROPOSALS_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "proposals"))
 FILENAME_RE = re.compile(r"^(\d+)-proposal\.md$")
 MAX_NTFY_BYTES = 4000
 MAX_GITHUB_SECRET_BYTES = 48000
+AI_SLOP_RE = re.compile(
+    r"\b(delve|tapestry|testament to|beacon of|navigating the landscape)\b",
+    re.IGNORECASE,
+)
 
 
 def collect_and_validate_proposals(proposals_dir: str) -> tuple[dict[str, str], list[str]]:
@@ -26,6 +30,7 @@ def collect_and_validate_proposals(proposals_dir: str) -> tuple[dict[str, str], 
         return {}, [f"No proposal files found matching {pattern}"]
 
     mapping: dict[str, str] = {}
+    seen_texts: dict[str, str] = {}
     errors: list[str] = []
 
     print(f"Scanning {proposals_dir} ({len(files)} file(s)):")
@@ -53,8 +58,20 @@ def collect_and_validate_proposals(proposals_dir: str) -> tuple[dict[str, str], 
             non_ascii = sorted({ch for ch in text if ord(ch) > 127})
             sample = " ".join(f"U+{ord(ch):04X}" for ch in non_ascii[:5])
             issues.append(f"contains non-ASCII characters ({sample})")
+        if " -- " in text:
+            issues.append("contains double-dash prose separator (' -- ')")
+        slop_match = AI_SLOP_RE.search(text)
+        if slop_match:
+            issues.append(f"contains banned AI buzzword ('{slop_match.group(0)}')")
         if byte_len > MAX_NTFY_BYTES:
             issues.append(f"exceeds ntfy safe limit ({byte_len} > {MAX_NTFY_BYTES} bytes)")
+
+        normalized = " ".join(text.split())
+        if normalized in seen_texts:
+            other_num = seen_texts[normalized]
+            issues.append(f"Duplicate proposal content between #{other_num} and #{issue_num}")
+        else:
+            seen_texts[normalized] = issue_num
 
         if issues:
             msg = f"#{issue_num} ({byte_len} bytes): {'; '.join(issues)}"

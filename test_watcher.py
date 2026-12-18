@@ -358,8 +358,11 @@ class SecurityAndDrillAndLoopTests(unittest.TestCase):
         self.assertEqual(rc_auto, 0)
         self.assertEqual(len(posted), 2)
         self.assertEqual(posted[0]["actions"][0]["action"], "copy")
+        self.assertEqual(posted[0]["actions"][0]["label"], "Copy #110386 Proposal")
         self.assertEqual(posted[0]["actions"][0]["value"], proposal)
+        self.assertEqual(posted[0]["actions"][1]["label"], "Open #110386 Comment")
         self.assertEqual(posted[1]["message"], proposal)
+        self.assertIn("BACKUP COPY #110386", posted[1]["title"])
 
         # Unarmed drill sends diagnostic notice and returns exit code 1.
         posted.clear()
@@ -370,6 +373,93 @@ class SecurityAndDrillAndLoopTests(unittest.TestCase):
         self.assertEqual(rc_unarmed, 1)
         self.assertEqual(len(posted), 1)
         self.assertIn("999999", posted[0]["title"])
+
+    def test_strict_one_to_one_issue_binding_across_multiple_simultaneous_flips(self) -> None:
+        proposal_a = "## Proposal\n\n### Root cause\nProposal A ONLY for 110386."
+        proposal_b = "## Proposal\n\n### Root cause\nProposal B ONLY for 110469."
+        sent: list[dict[str, object]] = []
+
+        def fake_github_get(url: str, token, **kwargs):
+            if url.endswith("/issues/110386"):
+                return {
+                    "state": "open",
+                    "labels": [{"name": "Help Wanted"}],
+                    "comments": 2,
+                    "title": "[$175] Unread marker issue",
+                    "html_url": "https://github.com/Expensify/App/issues/110386",
+                }
+            if url.endswith("/issues/110469"):
+                return {
+                    "state": "open",
+                    "labels": [{"name": "Help Wanted"}],
+                    "comments": 3,
+                    "title": "[$175] Group by skeleton issue",
+                    "html_url": "https://github.com/Expensify/App/issues/110469",
+                }
+            return {
+                "total_count": 1,
+                "items": [
+                    {
+                        "number": 110999,
+                        "title": "[$250] Fresh unarmed web bug",
+                        "body": "[x] Windows: Chrome",
+                        "comments": 0,
+                        "html_url": "https://github.com/Expensify/App/issues/110999",
+                    }
+                ],
+            }
+
+        def fake_send_ntfy(topic, title, message, **kwargs):
+            sent.append(
+                {
+                    "title": title,
+                    "message": message,
+                    "click_url": kwargs.get("click_url"),
+                    "actions": kwargs.get("actions") or [],
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "seen.json")
+            check_expensify.save_state(state_path, initialized=True, alerted_ids=set())
+            with mock.patch.object(check_expensify, "github_get", side_effect=fake_github_get):
+                with mock.patch.object(check_expensify, "send_ntfy", side_effect=fake_send_ntfy):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        result = check_expensify.run_once(
+                            token=None,
+                            topic="t",
+                            proposals={110386: proposal_a, 110469: proposal_b},
+                            watched_issues=[110386, 110469],
+                            state_path=state_path,
+                            dry_run=False,
+                            sent_live_ping=False,
+                            secrets=[],
+                            telemetry={},
+                            sleep_fn=lambda _: None,
+                        )
+
+        self.assertEqual(result["new_alerts_sent"], 3)
+        # 2 alerts for #110386, 2 alerts for #110469, 1 unarmed alert for #110999.
+        self.assertEqual(len(sent), 5)
+
+        a1, a2, b1, b2, u1 = sent
+        self.assertIn("#110386", a1["title"])
+        self.assertEqual(a1["actions"][0]["label"], "Copy #110386 Proposal")
+        self.assertEqual(a1["actions"][0]["value"], proposal_a)
+        self.assertEqual(a1["actions"][1]["label"], "Open #110386 Comment")
+        self.assertEqual(a2["message"], proposal_a)
+        self.assertIn("BACKUP COPY #110386", a2["title"])
+
+        self.assertIn("#110469", b1["title"])
+        self.assertEqual(b1["actions"][0]["label"], "Copy #110469 Proposal")
+        self.assertEqual(b1["actions"][0]["value"], proposal_b)
+        self.assertEqual(b1["actions"][1]["label"], "Open #110469 Comment")
+        self.assertEqual(b2["message"], proposal_b)
+        self.assertIn("BACKUP COPY #110469", b2["title"])
+
+        self.assertIn("UNARMED", u1["title"])
+        self.assertIn("#110999", u1["title"])
+        self.assertFalse(any(act.get("action") == "copy" for act in u1["actions"]))
 
     def test_micro_burst_loop_exits_early_on_change(self) -> None:
         calls = 0
@@ -409,6 +499,18 @@ class BuildProposalsSecretTests(unittest.TestCase):
                 mapping, errors = build_proposals_secret.collect_and_validate_proposals(tmp)
         self.assertEqual(mapping, {})
         self.assertEqual(len(errors), 3)
+
+    def test_duplicate_proposal_content_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = "## Proposal\n\n### Root cause\nIdentical body copied twice."
+            with open(os.path.join(tmp, "110386-proposal.md"), "w", encoding="utf-8") as fh:
+                fh.write(shared)
+            with open(os.path.join(tmp, "110469-proposal.md"), "w", encoding="utf-8") as fh:
+                fh.write(shared)
+            with contextlib.redirect_stdout(io.StringIO()):
+                mapping, errors = build_proposals_secret.collect_and_validate_proposals(tmp)
+        self.assertTrue(any("Duplicate proposal content between #110386 and #110469" in err for err in errors))
+        self.assertEqual(sorted(mapping.keys()), ["110386"])
 
     def test_valid_proposal_round_trips_into_watcher_loader(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

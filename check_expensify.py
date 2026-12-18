@@ -21,7 +21,7 @@ import urllib.request
 from typing import Any, Callable, Iterable
 
 REPO = "Expensify/App"
-WATCHED_ISSUES = [110386, 110469, 110473, 110390, 110174, 110329]
+WATCHED_ISSUES = [110386, 110469, 110174, 110390]
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.json")
 MAX_SEEN_IDS = 300
 MAX_NTFY_MESSAGE_BYTES = 4000
@@ -357,6 +357,7 @@ def send_proposal_copy_notification(
     proposal_text: str,
     html_url: str,
     *,
+    title: str = "",
     dry_run: bool,
     secrets: Iterable[str] = (),
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -368,8 +369,17 @@ def send_proposal_copy_notification(
 
     actions: list[dict[str, Any]] = []
     if can_attach_copy:
-        actions.append({"action": "copy", "label": "Copy Proposal", "value": proposal_text})
-    actions.append({"action": "view", "label": "Open Comment Box", "url": comment_url})
+        actions.append({"action": "copy", "label": f"Copy #{num} Proposal", "value": proposal_text})
+    actions.append({"action": "view", "label": f"Open #{num} Comment", "url": comment_url})
+
+    short_title = " ".join((title or "").split())
+    if len(short_title) > 48:
+        short_title = short_title[:45].rstrip() + "..."
+    backup_title = (
+        f"BACKUP COPY #{num}: {short_title}"
+        if short_title
+        else f"BACKUP COPY #{num} (Long-press body -> Copy)"
+    )
 
     if encoded_len > MAX_NTFY_MESSAGE_BYTES:
         print(
@@ -387,7 +397,7 @@ def send_proposal_copy_notification(
             title=f"BACKUP PROPOSAL #{num} (Too long for body)",
             message=(
                 f"Proposal #{num} is {encoded_len} bytes (ntfy body cap is 4096 bytes). "
-                f"Use the Copy Proposal button or open proposals/{num}-proposal.md."
+                f"Use the Copy #{num} Proposal button or open proposals/{num}-proposal.md."
             ),
             priority=4,
             tags=["warning", "clipboard"],
@@ -408,7 +418,7 @@ def send_proposal_copy_notification(
 
     send_ntfy(
         topic,
-        title=f"BACKUP COPY #{num} (Long-press body -> Copy)",
+        title=backup_title,
         message=proposal_text,
         priority=4,
         tags=["clipboard"],
@@ -433,11 +443,14 @@ def send_armed_alert(
     secrets: Iterable[str] = (),
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> None:
-    """Send urgent Alert #1 (with 1-tap Copy Proposal button) + pure-body Alert #2 backup."""
+    """Send urgent Alert #1 (strictly bound to #num) + pure-body Alert #2 backup if armed."""
     comment_url = f"{html_url}#new_comment_field"
     price = extract_bounty_price(title)
     prefix = "[DRILL] " if is_drill else ""
-    alert_title = f"{prefix}READY TO PASTE: Expensify #{num} is HELP WANTED!"
+    if proposal_text:
+        alert_title = f"{prefix}READY TO PASTE: Expensify #{num} is HELP WANTED!"
+    else:
+        alert_title = f"{prefix}UNARMED Watched Issue: Expensify #{num} is HELP WANTED (No Proposal)"
 
     meta_parts: list[str] = []
     if price:
@@ -452,20 +465,24 @@ def send_armed_alert(
     if meta_line:
         lines.append(meta_line)
     if proposal_text:
-        lines.append("1. Tap 'Copy Proposal'  2. Tap 'Open Comment Box'  3. Paste & Post.")
+        lines.append(
+            f"1. Tap 'Copy #{num} Proposal'  2. Tap 'Open #{num} Comment'  3. Paste & Post."
+        )
     else:
-        lines.append("Tap to open comment box and review latest comments.")
+        lines.append(
+            f"No armed proposal for #{num}. Open issue to review comments before drafting."
+        )
     alert_body = "\n".join(lines)
 
     base_actions: list[dict[str, Any]] = [
-        {"action": "view", "label": "Open Comment Box", "url": comment_url},
-        {"action": "view", "label": "Top of Issue", "url": html_url},
+        {"action": "view", "label": f"Open #{num} Comment", "url": comment_url},
+        {"action": "view", "label": f"View #{num} Issue", "url": html_url},
     ]
 
     prop_bytes = len(proposal_text.encode("utf-8")) if proposal_text else 0
     has_copy_action = bool(proposal_text and prop_bytes <= MAX_NTFY_COPY_ACTION_BYTES)
     actions_with_copy: list[dict[str, Any]] = (
-        [{"action": "copy", "label": "Copy Proposal", "value": proposal_text}] + base_actions
+        [{"action": "copy", "label": f"Copy #{num} Proposal", "value": proposal_text}] + base_actions
         if has_copy_action
         else base_actions
     )
@@ -481,6 +498,7 @@ def send_armed_alert(
                 num,
                 proposal_text,
                 html_url,
+                title=title,
                 dry_run=True,
                 secrets=secrets,
                 sleep_fn=sleep_fn,
@@ -493,7 +511,7 @@ def send_armed_alert(
             title=alert_title,
             message=alert_body,
             priority=5,
-            tags=["rotating_light", "moneybag"],
+            tags=["rotating_light", "moneybag"] if proposal_text else ["bell", "warning"],
             click_url=comment_url,
             actions=actions_with_copy,
             secrets=secrets,
@@ -529,6 +547,7 @@ def send_armed_alert(
             num,
             proposal_text,
             html_url,
+            title=title,
             dry_run=False,
             secrets=secrets,
             sleep_fn=sleep_fn,
@@ -776,15 +795,15 @@ def run_once(
                         print(f"  ERROR: {err}", file=sys.stderr)
                 else:
                     actions = [
-                        {"action": "view", "label": "Open Comment Box", "url": comment_url},
-                        {"action": "view", "label": "Top of Issue", "url": html_url},
+                        {"action": "view", "label": f"Open #{num} Issue", "url": html_url},
+                        {"action": "view", "label": f"Open #{num} Comment", "url": comment_url},
                     ]
-                    alert_title = f"NEW Web Help Wanted: Expensify #{num}"
+                    alert_title = f"UNARMED Web Help Wanted: #{num} (No Proposal Yet)"
                     price_str = f" | {price}" if price else ""
                     alert_body = (
                         f"{title}\n"
                         f"Platform: {plat}{price_str} | Comments: {comments}\n"
-                        f"Review comments before drafting or posting a proposal."
+                        f"No armed proposal for #{num}. Review comments before drafting."
                     )
                     if dry_run:
                         print(
