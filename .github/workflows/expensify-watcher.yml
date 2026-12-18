@@ -28,6 +28,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PROPOSALS_JSON: ${{ secrets.PROPOSALS_JSON }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             python check_expensify.py --test-ping

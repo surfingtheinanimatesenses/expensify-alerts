@@ -21,6 +21,7 @@ REPO = "Expensify/App"
 WATCHED_ISSUES = [110386, 110469, 110174, 110329]
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.json")
 MAX_SEEN_IDS = 300
+MAX_NTFY_BYTES = 4000
 USER_AGENT = "expensify-bounty-watcher"
 
 WEB_PLATFORM_RE = re.compile(r"\[x\]\s*(Windows|MacOS)", re.IGNORECASE)
@@ -103,6 +104,59 @@ def save_state(path: str, initialized: bool, alerted_ids: set[int]) -> None:
         fh.write("\n")
 
 
+def load_proposals_from_env() -> dict[int, str]:
+    raw = os.environ.get("PROPOSALS_JSON") or ""
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        print("WARN: PROPOSALS_JSON could not be parsed as valid JSON; ignoring.", file=sys.stderr)
+        return {}
+    if not isinstance(parsed, dict):
+        print("WARN: PROPOSALS_JSON must be a JSON object mapping issue numbers to text; ignoring.", file=sys.stderr)
+        return {}
+    proposals: dict[int, str] = {}
+    for key, val in parsed.items():
+        if not isinstance(val, str) or not val.strip():
+            continue
+        try:
+            num = int(str(key).strip())
+        except ValueError:
+            continue
+        proposals[num] = val.strip()
+    return proposals
+
+
+def send_proposal_copy_notification(topic: str, num: int, proposal_text: str, dry_run: bool) -> None:
+    encoded = proposal_text.encode("utf-8")
+    byte_len = len(encoded)
+    if byte_len > MAX_NTFY_BYTES:
+        print(f"  WARN: Proposal for #{num} is {byte_len} bytes (> {MAX_NTFY_BYTES}); sending pointer notice instead.")
+        if dry_run:
+            print(f"  [DRY-RUN] Would send oversized proposal notice for #{num} ({byte_len} bytes)")
+            return
+        send_ntfy(
+            topic,
+            title=f"PROPOSAL #{num} TOO LONG FOR NTFY",
+            message=f"Proposal #{num} is {byte_len} bytes (ntfy limit is 4096 bytes). Open proposals/{num}-proposal.md to copy it.",
+            priority=4,
+            tags="warning,clipboard",
+        )
+        return
+    if dry_run:
+        print(f"  [DRY-RUN] Would send private copy-ready proposal for #{num} ({byte_len} bytes)")
+        return
+    send_ntfy(
+        topic,
+        title=f"COPY PROPOSAL #{num} (Tap and Copy)",
+        message=proposal_text,
+        priority=4,
+        tags="clipboard",
+    )
+    print(f"  SENT private copy-ready proposal for #{num} ({byte_len} bytes)")
+
+
 def classify_platforms(body: str) -> tuple[bool, str]:
     text = body or ""
     has_web = bool(WEB_PLATFORM_RE.search(text))
@@ -124,16 +178,22 @@ def main() -> int:
 
     token = os.environ.get("GITHUB_TOKEN") or None
     topic = (os.environ.get("NTFY_TOPIC") or "").strip()
+    proposals = load_proposals_from_env()
+    armed_ids = sorted(proposals.keys())
 
     state = load_state(STATE_FILE)
     was_initialized = bool(state["initialized"])
     alerted_ids: set[int] = set(state["alerted_help_wanted"])
     original_alerted = set(alerted_ids)
-    watched_set = set(WATCHED_ISSUES)
+    watched_issues = sorted(set(WATCHED_ISSUES) | set(proposals.keys()))
+    watched_set = set(watched_issues)
 
     sent_live_ping = False
     if args.test_ping:
-        msg = f"Expensify Watcher is LIVE! Monitoring watched issues {WATCHED_ISSUES} + new Web Help Wanted drops."
+        msg = (
+            f"Expensify Watcher is LIVE! Monitoring watched issues {watched_issues} "
+            f"+ new Web Help Wanted drops. Armed proposals: {armed_ids}."
+        )
         if args.dry_run:
             print(f"[DRY-RUN] Would send test ping: {msg}")
         else:
@@ -148,8 +208,8 @@ def main() -> int:
             print("Sent test ping notification.")
 
     # Check A: Watched pre-Help-Wanted issues
-    print(f"=== Check A: Watched Issues ({len(WATCHED_ISSUES)}) ===")
-    for num in WATCHED_ISSUES:
+    print(f"=== Check A: Watched Issues ({len(watched_issues)}) | Armed proposals: {armed_ids} ===")
+    for num in watched_issues:
         issue = github_get(f"https://api.github.com/repos/{REPO}/issues/{num}", token)
         issue_state = issue.get("state", "unknown")
         labels = [lbl.get("name", "") for lbl in issue.get("labels", [])]
@@ -157,17 +217,19 @@ def main() -> int:
         comments = issue.get("comments", 0)
         title = issue.get("title", "")
         html_url = issue.get("html_url", f"https://github.com/{REPO}/issues/{num}")
-        print(f"  #{num} [{issue_state}] HW={is_hw} comments={comments} labels={labels}")
+        print(f"  #{num} [{issue_state}] HW={is_hw} comments={comments} armed={num in proposals} labels={labels}")
 
         if issue_state == "open" and is_hw and num not in alerted_ids:
             alert_title = f"READY TO PASTE: Expensify #{num} is HELP WANTED!"
             alert_body = (
                 f"{title}\n"
                 f"Comments: {comments}\n"
-                f"Action: Check latest comments first, then paste your pre-written proposal."
+                f"Action: Tap notification to open issue, skim latest comments, then copy proposal from the next alert."
             )
             if args.dry_run:
                 print(f"  [DRY-RUN] Would send URGENT ntfy alert: {alert_title} -> {html_url}")
+                if num in proposals:
+                    send_proposal_copy_notification(topic, num, proposals[num], dry_run=True)
             else:
                 send_ntfy(
                     topic,
@@ -177,6 +239,8 @@ def main() -> int:
                     tags="rotating_light,moneybag",
                     click_url=html_url,
                 )
+                if num in proposals:
+                    send_proposal_copy_notification(topic, num, proposals[num], dry_run=False)
                 alerted_ids.add(num)
                 print(f"  SENT URGENT alert for #{num}")
 
@@ -204,7 +268,10 @@ def main() -> int:
             is_web_friendly, plat = classify_platforms(item.get("body", ""))
             print(f"    #{num} [{plat} | web_ok={is_web_friendly} | c={item.get('comments', 0)}] {item.get('title', '')[:80]}")
 
-        msg = f"Expensify Watcher is LIVE! Monitoring watched issues {WATCHED_ISSUES} + new Web Help Wanted drops."
+        msg = (
+            f"Expensify Watcher is LIVE! Monitoring watched issues {watched_issues} "
+            f"+ new Web Help Wanted drops. Armed proposals: {armed_ids}."
+        )
         if args.dry_run:
             print(f"  [DRY-RUN] Would mark initialized=True and send live ping: {msg}")
         else:
@@ -237,6 +304,8 @@ def main() -> int:
             )
             if args.dry_run:
                 print(f"  [DRY-RUN] Would send ntfy alert: {alert_title} -> {html_url}")
+                if num in proposals:
+                    send_proposal_copy_notification(topic, num, proposals[num], dry_run=True)
             else:
                 send_ntfy(
                     topic,
@@ -246,6 +315,8 @@ def main() -> int:
                     tags="bell,dollar",
                     click_url=html_url,
                 )
+                if num in proposals:
+                    send_proposal_copy_notification(topic, num, proposals[num], dry_run=False)
                 alerted_ids.add(num)
                 print(f"  SENT alert for #{num}")
 
