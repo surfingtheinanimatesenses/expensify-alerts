@@ -47,7 +47,7 @@ Other workflow dispatch modes:
 ---
 
 ## How 24/7 Monitoring Works
-- GitHub Actions runs on `*/5 * * * *` and performs a **micro-burst polling loop** (`--loop-seconds 210 --interval-seconds 50`), checking ~4x per cron cycle (~every 50 seconds during active windows) and exiting immediately to commit `seen.json` the moment an alert fires.
+- GitHub Actions runs on `2,7,12,17,22,27,32,37,42,47,52,57 * * * *` (offset off peak `:00/:05` minutes) and performs a **micro-burst polling loop** (`--loop-seconds 250 --interval-seconds 45`), polling every ~45 seconds for 4.2 minutes per cron tick and exiting immediately to commit `seen.json` the moment an alert fires.
 - Watched issues are checked individually (one transient failure never blocks the others).
 - Every HTTP request has automatic retry/backoff (handles `ntfy.sh` HTTP 429 / 5xx and network blips).
 - If Alert #1's `copy` action payload is ever rejected (HTTP 400/413), it degrades gracefully and re-sends Alert #1 without the `copy` action so you never miss an urgent alert.

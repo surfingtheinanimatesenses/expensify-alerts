@@ -2,7 +2,7 @@ name: Expensify Help Wanted Watcher
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -67,7 +67,7 @@ jobs:
                 ;;
             esac
           else
-            python check_expensify.py --loop-seconds 210 --interval-seconds 50
+            python check_expensify.py --loop-seconds 250 --interval-seconds 45
           fi
 
       - name: Commit updated seen.json if changed
